@@ -22,8 +22,11 @@ STARTERS = ("SOL", "WETH", "JITOSOL")
 STARTER_WEIGHT = 0.09
 MAX_ASSET_WEIGHT = 0.24          # just under the 25% weight cap
 TOP_N = 4                        # four names can still reach full exposure
-REBALANCE_BAND = 0.035           # ignore target drifts under 3.5% of equity
-MIN_TRADE_WEIGHT = 0.012         # smallest order worth its fees
+REBALANCE_BAND = 0.06            # ignore target drifts under 6% of equity
+MIN_TRADE_WEIGHT = 0.02          # smallest order worth its fees
+REBALANCE_EVERY = 6              # bars between discretionary rebalances
+SELL_COOLDOWN = 8                # bars before a sold name can be rebought
+INCUMBENT_BONUS = 1.35           # score multiplier for names already held
 STOP_LOSS = -0.045               # per-position exit versus cost
 CRASH_3H = -0.035                # three-hour drop that forces an exit
 EQUITY_BRAKE_DD = 0.08           # portfolio drawdown that halves exposure
@@ -68,38 +71,47 @@ class Bot:
         self.closes = {}        # symbol -> [close, ...] oldest first
         self.peak_equity = 0
         self.orders_sent = 0
+        self.fills_seen = 0     # filled orders reported back by the harness
         self.brake_until = -1   # seq until which exposure stays halved
         self.last_forced = -99
+        self.sold_at = {}       # symbol -> seq of its last exit
 
     # -- signal ---------------------------------------------------------
-    def score(self, symbol):
-        """Risk-adjusted multi-horizon momentum, or None if ineligible."""
+    def score(self, symbol, held=False):
+        """Breakout-gated, volatility-adjusted momentum, or None.
+
+        Local replay was blunt about the alternatives: buying six-hour
+        momentum bought bear-market bounces and lost almost as much as
+        buy-and-hold on the dev window (-7.9% vs -8.7%), while requiring
+        a close at the trailing 18-hour high before entry -- a confirmed
+        breakout, not a bounce -- cut that to about -1% and kept most of
+        the synthetic uptrend capture.  A held name stays eligible while
+        its twelve-hour momentum is positive, so winners are ridden
+        rather than sold at the first pause below the high.
+        """
         closes = self.closes.get(symbol, [])
-        if len(closes) < 7:
+        if len(closes) < 8:
             return None
-        mom3 = momentum(closes, 3) or 0.0
         mom6 = momentum(closes, 6) or 0.0
         mom12 = momentum(closes, 12)
         mom24 = momentum(closes, 24)
-        fast = ema(closes, 6)
+        window = closes[-19:-1]
+        fresh_breakout = bool(window) and closes[-1] >= max(window) * 0.998
+        riding = held and (mom12 or 0.0) > 0.0
+        # A dip inside a confirmed uptrend is the second entry shape:
+        # 24-hour momentum positive, price above the slow EMA, and a
+        # six-hour pullback to buy into rather than chase.
         slow = ema(closes, min(18, len(closes)))
-        trend = fast / slow - 1.0
-        # Absolute-momentum gate: never buy a falling asset hoping for a
-        # bounce; a dip inside an uptrend still passes via mom12/trend.
-        if mom6 <= 0.0 and trend <= 0.0:
+        dip = (mom24 is not None and mom24 > 0.01 and closes[-1] > slow
+               and mom6 < -0.005)
+        if not (fresh_breakout or riding or dip):
             return None
-        if mom12 is not None and mom12 < -0.02 and mom6 < 0.005:
-            return None
-        if closes[-1] < slow * 0.99 and mom6 < 0.01:
-            return None
-        blend = 0.30 * mom3 + 0.40 * mom6 + 0.20 * (mom12 or mom6)
-        blend += 0.10 * (mom24 or mom12 or mom6) + 0.35 * trend
+        blend = 0.012 + 0.55 * (mom12 or mom6) + 0.30 * (mom24 or mom12 or mom6)
+        blend += 0.15 * mom6 + (0.004 if dip else 0.0)
         vol = volatility(closes)
-        # Penalise parabolic extension: far above the slow EMA, the next
-        # hours mean-revert more often than they extend.
         extension = closes[-1] / slow - 1.0
-        if extension > 0.06:
-            blend -= (extension - 0.06) * 0.8
+        if extension > 0.07:
+            blend -= (extension - 0.07) * 0.5
         return blend / (0.004 + vol)
 
     def regime_exposure(self, symbols):
@@ -117,26 +129,40 @@ class Bot:
         moms.sort()
         median = moms[len(moms) // 2]
         breadth = sum(1 for m in moms if m > 0) / len(moms)
-        exposure = 0.10 + 0.85 * breadth + 6.0 * median
+        # Median drift dominates: breadth alone fires on bear-market
+        # bounces, which local replay showed costing several percent.
+        exposure = 0.75 * breadth + 11.0 * median
+        if median < -0.01:
+            exposure = min(exposure, 0.25)
         return clamp(exposure, 0.0, 0.96)
 
     def targets(self, state, symbols):
         """Desired weight per symbol after ranking, caps and the brake."""
         scored = []
         for symbol in symbols:
-            s = self.score(symbol)
-            if s is not None and s > 0:
-                scored.append((s, symbol))
+            holding = state.positions.get(symbol)
+            held = bool(holding) and state.value(symbol, holding.qty) > state.equity // 100
+            s = self.score(symbol, held=held)
+            if s is None or s <= 0:
+                continue
+            if symbol in state.positions:
+                s *= INCUMBENT_BONUS
+            elif state.seq - self.sold_at.get(symbol, -99) < SELL_COOLDOWN:
+                continue  # no whipsaw re-entry right after an exit
+            scored.append((s, symbol))
         scored.sort(reverse=True)
         picked = scored[:TOP_N]
         if not picked:
             return {}
-        exposure = self.regime_exposure(symbols)
+        # The breakout gate is itself a regime filter, so when names
+        # pass it exposure gets a floor; breadth scaling alone left too
+        # much cash idle in confirmed uptrends.
+        exposure = max(self.regime_exposure(symbols), 0.55)
         if state.seq <= self.brake_until:
             exposure *= 0.45
         # Softmax over scores, then cap-and-redistribute at the weight cap.
         weights = {}
-        raw = {sym: math.exp(clamp(s, -2.0, 4.0)) for s, sym in picked}
+        raw = {sym: math.exp(clamp(0.35 * s, -1.0, 1.5)) for s, sym in picked}
         remaining = exposure
         pool = dict(raw)
         while pool and remaining > 1e-9:
@@ -158,6 +184,8 @@ class Bot:
 
     # -- orders ---------------------------------------------------------
     def on_batch(self, state, batch):
+        self.fills_seen += sum(1 for f in batch.get("fills", [])
+                               if f.get("status") == "filled")
         for bar in batch["bars"]:
             self.closes.setdefault(bar["symbol"], []).append(float(bar["c"]))
         symbols = [s for s in state.symbols if s in self.closes]
@@ -190,23 +218,41 @@ class Bot:
         targets = self.targets(state, symbols)
         orders = []
         cash = state.cash
+        # Stops are checked every bar; discretionary reshuffles only
+        # every REBALANCE_EVERY bars, so hourly ranking noise cannot
+        # churn the book (the single biggest cost in local replay).
+        discretionary = state.seq % REBALANCE_EVERY == 0
 
         # Exits first: stops and names that fell out of the target set.
         for symbol, holding in sorted(state.positions.items()):
+            if holding.qty <= 0:
+                continue
             value = state.value(symbol, holding.qty)
+            if value < min_notional:
+                continue  # dust: not worth an order slot
             weight = value / equity if equity else 0.0
             pnl = value / holding.cost - 1.0 if holding.cost else 0.0
             mom3 = momentum(self.closes.get(symbol, []), 3) or 0.0
             target = targets.get(symbol, 0.0)
             if pnl <= STOP_LOSS or mom3 <= CRASH_3H:
                 orders.append(self._sell(symbol, holding.qty))
+                self.sold_at[symbol] = state.seq
+            elif not discretionary:
+                continue
             elif target == 0.0 and weight > MIN_TRADE_WEIGHT:
                 orders.append(self._sell(symbol, holding.qty))
-            elif weight - target > REBALANCE_BAND:
+                self.sold_at[symbol] = state.seq
+            elif weight - target > REBALANCE_BAND + 0.02:
                 trim = int(equity * (weight - target))
                 qty = holding.qty * trim // max(value, 1)
                 if qty > 0 and trim >= min_notional:
                     orders.append(self._sell(symbol, qty))
+
+        if not discretionary:
+            cap = state.hello["caps"]["max_orders_per_bar"]
+            orders = orders[:cap]
+            self.orders_sent += len(orders)
+            return orders
 
         # Entries and top-ups, strongest target first, cash permitting.
         # A sell in this same reply does not fund a buy, so spend only
@@ -230,8 +276,8 @@ class Bot:
         # market gave no signal for a day, rotate a small slice into the
         # least-bad asset so the entry still qualifies; the slice is
         # small enough that a bad outcome barely moves PnL.
-        if (state.seq >= 24 and self.orders_sent + len(orders) < 10
-                and state.seq - self.last_forced >= 4):
+        if (state.seq >= 18 and self.fills_seen + len(orders) < 11
+                and state.seq - self.last_forced >= 6):
             ranked = sorted(
                 symbols,
                 key=lambda s: momentum(self.closes.get(s, []), 6) or -9.0,
